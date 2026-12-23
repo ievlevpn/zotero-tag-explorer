@@ -1,6 +1,6 @@
 // Self-check for the pure helpers: `node test.js`.
 const assert = require("assert");
-const { fuzzy, rank, tagCounts, matchTags, matchColls, countByCollection, renameInList, parseMarkup, markRuns, matchText, neighbours, matchBooks, bookList, related, dupeClusters, nearMisses, clusterKey, withoutDismissed, groupByBook, splitMath, fitsAsMath } = require("./bootstrap.js");
+const { fuzzy, rank, tagCounts, matchTags, matchColls, countByCollection, renameInList, parseMarkup, markRuns, matchText, neighbours, matchBooks, bookList, related, dupeClusters, nearMisses, nearMissesAsync, flatCollections, clusterKey, withoutDismissed, groupByBook, splitMath, fitsAsMath } = require("./bootstrap.js");
 
 assert.ok(fuzzy("", "anything"));
 assert.ok(fuzzy("mdv", "medieval"));
@@ -251,4 +251,53 @@ const books = groupByBook(list);
 assert.deepStrictEqual(books.map((b) => b.title), ["Being and Time", "Negative Dialectics"]);
 assert.deepStrictEqual(books[0].rows.map((r) => r.sort), ["00001", "00002"]);
 
-console.log("ok");
+// --- flatCollections: cycle safety and library prefixing -----------------
+{
+	const a = { id: 1, name: "Root", children: [] };
+	const b = { id: 2, name: "Child", children: [] };
+	const c = { id: 3, name: "Self", children: [] };
+	a.children.push(b);
+	b.children.push(a); // 2-cycle back to ancestor
+	c.children.push(c); // self-cycle
+	const flat = flatCollections([{ libraryID: 1, name: "My Library", collections: [a, c] }]);
+	assert.deepStrictEqual(flat, [
+		{ id: 1, path: "Root" },
+		{ id: 2, path: "Root / Child" },
+		{ id: 3, path: "Self" },
+	]);
+}
+
+// --- nearMisses: scale, bucket cap, and async cancellation ---------------
+{
+	const big = [];
+	// 5,000 synthetic tags with realistic length + one real typo pair + one
+	// ultra-generic bucket (>80 single-char variants) that must be skipped.
+	for (let i = 0; i < 5000; i++) {
+		big.push(tag(`concept-topic-${String(i).padStart(5, "0")}`, i % 7 === 0 ? 5 : 1));
+	}
+	big.push(tag("phenomenology", 12), tag("phenomenolagy", 1));
+	for (let i = 0; i < 90; i++) {
+		big.push(tag("generic_" + String.fromCharCode(0x0100 + i) + "_bucket", i === 0 ? 10 : 1));
+	}
+	const t0 = Date.now();
+	const found = nearMisses(big);
+	const elapsed = Date.now() - t0;
+	assert.ok(elapsed < 2000, `nearMisses on 5k+ tags should be fast, took ${elapsed}ms`);
+	assert.ok(found.some((c) => c.tags[0].tag === "phenomenology" && c.tags[1].tag === "phenomenolagy"),
+		"real typo should still be detected in large library");
+	assert.ok(!found.some((c) => c.tags[0].tag.startsWith("generic_")),
+		"ultra-generic bucket (>80 entries) should be skipped");
+
+	// Async chunked variant matches sync output and honours cancellation.
+	Promise.all([
+		nearMissesAsync(big).then((asyncFound) => {
+			assert.deepStrictEqual(asyncFound, found);
+		}),
+		nearMissesAsync(big, () => true).then((aborted) => {
+			assert.strictEqual(aborted, null);
+		}),
+	]).then(() => console.log("ok")).catch((err) => {
+		console.error(err);
+		process.exit(1);
+	});
+}

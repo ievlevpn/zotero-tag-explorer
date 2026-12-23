@@ -14,7 +14,10 @@
 
 const TAG_CAP = 400;   // rows rendered per search — tags or books
 const BOOK_TAGS = 24;  // tag chips shown on a book before "+N more"
-const HL_CAP = 200;       // highlights rendered per tag before "show all"
+const HL_CAP = 200;       // highlights rendered per tag per page
+const DUPE_CAP = 100;     // duplicate clusters rendered per section per page
+const NEAR_BUCKET_CAP = 80; // skip ultra-generic near-miss buckets (>80 tags)
+const KATEX_CACHE_MAX = 512; // bounded LRU cache for rendered KaTeX HTML
 
 let menuID = null;
 let collectionMenuID = null;
@@ -25,8 +28,16 @@ let dismissed = [];       // [[name, name, …]] you have said are not duplicate
 let libTags = [];         // [{ tag, n, libs }] every tag in the library, with how
                           // many items carry it — a merge moves items, not
                           // highlights, and reaches tags no annotation has
+let rawDupes = [];        // unfiltered dupeClusters(libTags)
+let rawNears = [];        // unfiltered nearMisses(libTags)
 let dupes = [];           // clusters of the same tag spelled differently
 let nears = [];           // one-letter neighbours worth a second look
+let nearsPending = false; // true while chunked nearMissesAsync() is running
+let dupesGen = 0;         // generation counter to abort stale nearMisses runs
+let indexGen = 0;         // generation counter to abort stale buildIndex runs
+let onDupesUpdated = null; // UI refresh callback when async near-misses finish
+let activeCleanup = null; // clears timers/listeners of the current build()
+let mutating = false;     // in-flight guard for tag rename / merge transactions
 let loading = null;       // the in-flight buildIndex(), or null
 let win = null;           // the one explorer window
 let scope = null;         // collection id the view is restricted to, or null
@@ -444,42 +455,112 @@ const sum = (tags) => tags.reduce((k, t) => k + t.n, 0);
 // "XII век"/"XIV век", "Кант"/"Конт"), so two guards do the work: the names must
 // be long enough that one letter is a small share of them, and one must be used
 // once while the other is established. That turns 73 guesses into a handful.
-function nearMisses(counts, minLength = 8, established = 3) {
+const BUCKET_OVERFLOW = Symbol("overflow");
+
+function prepNearTags(counts, minLength, established) {
 	const by = new Map();
 	for (const c of counts) by.set(c.tag, c.n);
-	const buckets = new Map();
-	const add = (k, t) => {
-		if (!buckets.has(k)) buckets.set(k, new Set());
-		buckets.get(k).add(t);
-	};
-	for (const c of counts) {
-		if (c.tag.length < minLength) continue;
-		const low = fold(c.tag);
-		add(low, c.tag);
-		for (let i = 0; i < low.length; i++) add(low.slice(0, i) + "\u0000" + low.slice(i + 1), c.tag);
+	const items = [];
+	for (const [tag, n] of by) {
+		if (tag.length < minLength) continue;
+		if (n < 1 || (n !== 1 && n < established)) continue;
+		items.push({ tag, n, low: fold(tag), stem: stem(tag) });
 	}
-	const out = new Map();
-	for (const set of buckets.values()) {
-		if (set.size < 2) continue;
-		const list = [...set];
-		for (let i = 0; i < list.length; i++) {
-			for (let j = i + 1; j < list.length; j++) {
-				const a = list[i], b = list[j];
-				if (Math.abs(a.length - b.length) > 1) continue;
-				if (stem(a) === stem(b)) continue;          // dupeClusters already has it
-				const lo = Math.min(by.get(a), by.get(b));
-				const hi = Math.max(by.get(a), by.get(b));
-				if (lo !== 1 || hi < established) continue;
-				const key = [a, b].sort().join("\u0000");
-				if (!out.has(key)) {
-					out.set(key, { why: "one letter", tags: [{ tag: a, n: by.get(a) }, { tag: b, n: by.get(b) }]
-						.sort((x, y) => y.n - x.n) });
-				}
+	return items;
+}
+
+function addNearBucket(buckets, k, item) {
+	const cur = buckets.get(k);
+	if (cur === undefined) { buckets.set(k, item); return; }
+	if (cur === BUCKET_OVERFLOW) return;
+	if (Array.isArray(cur)) {
+		if (cur[cur.length - 1] === item) return;
+		if (cur.length >= NEAR_BUCKET_CAP) buckets.set(k, BUCKET_OVERFLOW);
+		else cur.push(item);
+	} else if (cur !== item) {
+		buckets.set(k, [cur, item]);
+	}
+}
+
+function indexNearItem(buckets, item) {
+	const low = item.low;
+	addNearBucket(buckets, low, item);
+	for (let i = 0; i < low.length; i++) {
+		addNearBucket(buckets, low.slice(0, i) + "\u0000" + low.slice(i + 1), item);
+	}
+}
+
+function checkNearBucket(list, established, out) {
+	for (let i = 0; i < list.length; i++) {
+		const a = list[i];
+		for (let j = i + 1; j < list.length; j++) {
+			const b = list[j];
+			if (Math.abs(a.tag.length - b.tag.length) > 1) continue;
+			if (a.stem === b.stem) continue;          // dupeClusters already has it
+			const lo = a.n < b.n ? a.n : b.n;
+			const hi = a.n < b.n ? b.n : a.n;
+			if (lo !== 1 || hi < established) continue;
+			const key = a.tag < b.tag ? a.tag + "\u0000" + b.tag : b.tag + "\u0000" + a.tag;
+			if (!out.has(key)) {
+				const first = a.n >= b.n ? { tag: a.tag, n: a.n } : { tag: b.tag, n: b.n };
+				const second = a.n >= b.n ? { tag: b.tag, n: b.n } : { tag: a.tag, n: a.n };
+				out.set(key, { why: "one letter", tags: [first, second] });
 			}
 		}
 	}
+}
+
+function sortNearResults(out) {
 	return [...out.values()]
 		.sort((a, b) => sum(b.tags) - sum(a.tags) || a.tags[0].tag.localeCompare(b.tags[0].tag));
+}
+
+function nearMisses(counts, minLength = 8, established = 3) {
+	const items = prepNearTags(counts, minLength, established);
+	const buckets = new Map();
+	for (const item of items) indexNearItem(buckets, item);
+	const out = new Map();
+	for (const val of buckets.values()) {
+		if (Array.isArray(val)) checkNearBucket(val, established, out);
+	}
+	return sortNearResults(out);
+}
+
+function yieldTick() {
+	return new Promise((resolve) => {
+		if (typeof setTimeout === "function") setTimeout(resolve, 0);
+		else if (typeof Services !== "undefined" && Services.tm) Services.tm.dispatchToMainThread(resolve);
+		else resolve();
+	});
+}
+
+// Chunked async version of nearMisses(): yields between small slices so large
+// tag libraries (10k+ tags) never freeze the UI thread, and aborts cleanly via
+// `isStale()` when tags change or the window closes.
+async function nearMissesAsync(counts, isStale = () => false, minLength = 8, established = 3) {
+	const items = prepNearTags(counts, minLength, established);
+	const buckets = new Map();
+	const TAG_SLICE = 250;
+	for (let i = 0; i < items.length; i++) {
+		indexNearItem(buckets, items[i]);
+		if ((i + 1) % TAG_SLICE === 0) {
+			await yieldTick();
+			if (isStale()) return null;
+		}
+	}
+	const out = new Map();
+	const BUCKET_SLICE = 500;
+	let checked = 0;
+	for (const val of buckets.values()) {
+		if (!Array.isArray(val)) continue;
+		checkNearBucket(val, established, out);
+		if (++checked % BUCKET_SLICE === 0) {
+			await yieldTick();
+			if (isStale()) return null;
+		}
+	}
+	if (isStale()) return null;
+	return sortNearResults(out);
 }
 
 // A cluster is identified by exactly which names are in it. Add a fourth
@@ -600,10 +681,44 @@ function ensureKatexCSS(doc) {
 
 // KaTeX's output is markup we generated ourselves from `tex` with trust:false,
 // so it is parsed straight in rather than sanitized — trust:false is what keeps
-// \href and friends out of it.
+// \href and friends out of it. Reuse one DOMParser per window instead of
+// constructing a new parser per formula, and LRU-cache rendered HTML strings.
+const domParsers = new WeakMap();
+const katexCache = new Map();
+
+function parserFor(doc) {
+	const w = doc && doc.defaultView;
+	if (!w) return null;
+	let p = domParsers.get(w);
+	if (!p) domParsers.set(w, p = new w.DOMParser());
+	return p;
+}
+
+function renderKatex(tex, display) {
+	const key = (display ? "D:" : "I:") + tex;
+	if (katexCache.has(key)) {
+		const hit = katexCache.get(key);
+		katexCache.delete(key);
+		katexCache.set(key, hit);
+		return hit;
+	}
+	// throwOnError keeps one bad formula from taking out the card: KaTeX renders
+	// what it can and marks the rest in place.
+	const html = safe(() => katexLib.renderToString(tex, {
+		displayMode: !!display, throwOnError: false, strict: false, trust: false,
+	}), null);
+	if (html !== null) {
+		katexCache.set(key, html);
+		if (katexCache.size > KATEX_CACHE_MAX) katexCache.delete(katexCache.keys().next().value);
+	}
+	return html;
+}
+
 function katexFragment(doc, html) {
 	return safe(() => {
-		const parsed = new doc.defaultView.DOMParser().parseFromString(html, "text/html");
+		const parser = parserFor(doc);
+		if (!parser) return null;
+		const parsed = parser.parseFromString(html, "text/html");
 		const frag = doc.createDocumentFragment();
 		for (const n of [...parsed.body.childNodes]) frag.append(doc.importNode(n, true));
 		return frag;
@@ -612,11 +727,7 @@ function katexFragment(doc, html) {
 
 // One formula, typeset into `parent`.
 function mathInto(doc, parent, tex, display) {
-	// throwOnError keeps one bad formula from taking out the card: KaTeX renders
-	// what it can and marks the rest in place.
-	const html = safe(() => katexLib.renderToString(tex, {
-		displayMode: !!display, throwOnError: false, strict: false, trust: false,
-	}), null);
+	const html = renderKatex(tex, display);
 	const frag = html && katexFragment(doc, html);
 	// It refused outright: the source reads better than nothing.
 	parent.append(frag || tex);
@@ -645,10 +756,12 @@ function collectionsOf(item) {
 // instead, which also lets the event loop breathe between them.
 const CHUNK = 500;
 
-async function loadItems(ids, dataTypes) {
+async function loadItems(ids, dataTypes, gen) {
 	const out = [];
 	for (let i = 0; i < ids.length; i += CHUNK) {
+		if (gen !== undefined && gen !== indexGen) return null;
 		const part = (await Zotero.Items.getAsync(ids.slice(i, i + CHUNK))).filter(Boolean);
+		if (gen !== undefined && gen !== indexGen) return null;
 		await Zotero.Items.loadDataTypes(part, dataTypes);
 		out.push(...part);
 	}
@@ -657,14 +770,19 @@ async function loadItems(ids, dataTypes) {
 
 // One row per tagged annotation. The SQL only picks the ids — going through
 // the item API for everything else keeps this out of Zotero's schema.
-async function buildIndex() {
+async function buildIndex(gen) {
 	const ids = await Zotero.DB.columnQueryAsync(
 		"SELECT DISTINCT a.itemID FROM itemAnnotations a JOIN itemTags t ON t.itemID = a.itemID");
-	const anns = (await loadItems(ids, ["annotation", "tags"])).filter((a) => !a.deleted);
+	if (gen !== undefined && gen !== indexGen) return;
+	const loadedAnns = await loadItems(ids, ["annotation", "tags"], gen);
+	if (!loadedAnns) return;
+	const anns = loadedAnns.filter((a) => !a.deleted);
 
 	// The attachment holds the annotation; its parent is the book.
-	const parents = await loadItems([...new Set(anns.map((a) => a.parentID).filter(Boolean))]);
-	const tops = await loadItems([...new Set(parents.map((p) => p.parentID).filter(Boolean))]);
+	const parents = await loadItems([...new Set(anns.map((a) => a.parentID).filter(Boolean))], undefined, gen);
+	if (!parents) return;
+	const tops = await loadItems([...new Set(parents.map((p) => p.parentID).filter(Boolean))], undefined, gen);
+	if (!tops) return;
 
 	const collsOf = new Map();   // top item id → its collections, worked out once
 	const out = [];
@@ -690,8 +808,9 @@ async function buildIndex() {
 			colls: collsOf.get(top.id),
 		});
 	}
+	if (gen !== undefined && gen !== indexGen) return;
 	entries = out;
-	await loadLibraryTags();
+	await loadLibraryTags(gen);
 }
 
 const inScope = (e) => !scope || e.colls.has(scope);
@@ -699,7 +818,7 @@ const inScope = (e) => !scope || e.colls.has(scope);
 // Duplicate hunting looks at the whole library, not at the annotation index:
 // renaming a tag moves every item carrying it, so a pair like "Entropy"/"entropy"
 // that lives only on books is exactly as much a duplicate as one on highlights.
-async function loadLibraryTags() {
+async function loadLibraryTags(gen) {
 	// An annotation is in the trash when its attachment or the book above it is,
 	// without a row of its own — so all three levels are checked. And the whole
 	// index waits on this: a query that fails costs the duplicates panel, not
@@ -715,6 +834,8 @@ async function loadLibraryTags() {
 		+ "LEFT JOIN deletedItems dt ON dt.itemID = att.parentItemID "
 		+ "WHERE d.itemID IS NULL AND da.itemID IS NULL AND dt.itemID IS NULL "
 		+ "GROUP BY t.name, i.libraryID").catch((e) => { oops(e); return []; });
+	if (gen !== undefined && gen !== indexGen) return;
+	if (!win || win.closed) return;
 	const m = new Map();
 	for (const r of rows) {
 		let t = m.get(r.tag);
@@ -735,12 +856,34 @@ function libsOf(tag) {
 	return new Set(entries.filter((e) => e.tags.includes(tag)).map((e) => e.libraryID));
 }
 
-// Around 100ms over a real library, so it runs when the tags or the dismissals
-// change — not on every collection change and every press of Back, which is
-// where it used to sit.
+function applyDismissed() {
+	dupes = withoutDismissed(rawDupes, dismissed);
+	nears = withoutDismissed(rawNears, dismissed);
+}
+
+// Exact clusters are O(T) and run synchronously; near misses run asynchronously
+// in small yielded chunks so 10k+ tag libraries never freeze the UI thread, and
+// a generation counter aborts any superseded run.
 function recountDupes() {
-	dupes = withoutDismissed(dupeClusters(libTags), dismissed);
-	nears = withoutDismissed(nearMisses(libTags), dismissed);
+	const gen = ++dupesGen;
+	const snapshot = libTags;
+	rawDupes = dupeClusters(snapshot);
+	rawNears = [];
+	applyDismissed();
+	nearsPending = snapshot.length > 1;
+	if (!nearsPending) return;
+	nearMissesAsync(snapshot, () => gen !== dupesGen || !win || win.closed)
+		.then((found) => {
+			if (!found || gen !== dupesGen || !win || win.closed) return;
+			rawNears = found;
+			nearsPending = false;
+			applyDismissed();
+			if (onDupesUpdated) safe(onDupesUpdated);
+		})
+		.catch((e) => {
+			if (gen === dupesGen) nearsPending = false;
+			oops(e);
+		});
 }
 
 function rescope() {
@@ -984,6 +1127,25 @@ function dieIcon(doc) {
 	return icon;
 }
 
+function releaseMemory() {
+	if (activeCleanup) { safe(activeCleanup); activeCleanup = null; }
+	keyHandler = null;
+	onDupesUpdated = null;
+	dupesGen++;
+	indexGen++;
+	loading = null;
+	win = null;
+	entries = [];
+	counts = [];
+	libTags = [];
+	rawDupes = [];
+	rawNears = [];
+	dupes = [];
+	nears = [];
+	nearsPending = false;
+	katexCache.clear();
+}
+
 function open(collection) {
 	const main = Zotero.getMainWindow();
 	if (!main) return;
@@ -996,31 +1158,46 @@ function open(collection) {
 	// inherits chrome privileges, and the whole document is built here anyway.
 	win = main.openDialog("about:blank", "tag-explorer", features(main));
 	if (!win) return;
-	win.addEventListener("unload", () => saveState(win));
-	const go = () => safe(() => build(win));
-	if (win.document.readyState === "complete") go();
-	else win.addEventListener("load", go, { once: true });
+	const opened = win;
+	opened.addEventListener("unload", () => {
+		saveState(opened);
+		if (win === opened) releaseMemory();
+	}, { once: true });
+	const go = () => safe(() => build(opened));
+	if (opened.document.readyState === "complete") go();
+	else opened.addEventListener("load", go, { once: true });
 }
 
 // Every collection in every library, flattened depth-first and carrying the
 // path that makes it searchable: "Philosophy / Frankfurt School".
-function flatCollections() {
+// Accepts an optional `libs` array for unit testing; in Zotero reads live libraries.
+function flatCollections(libs) {
 	const out = [];
-	const libs = safe(() => Zotero.Libraries.getAll(), []);
-	for (const lib of libs) {
+	const allLibs = libs || safe(() => Zotero.Libraries.getAll(), []);
+	const visited = new Set();
+	for (const lib of allLibs) {
 		const walk = (c, prefix) => {
+			if (!c || visited.has(c.id)) return;
+			visited.add(c.id);
 			const path = prefix ? prefix + " / " + c.name : c.name;
 			out.push({ id: c.id, path });
-			for (const kid of safe(() => c.getChildCollections(), [])) walk(kid, path);
+			const kids = typeof c.getChildCollections === "function"
+				? safe(() => c.getChildCollections(), [])
+				: (c.children || []);
+			for (const kid of kids) walk(kid, path);
 		};
 		// A library name only earns a place in the path when there are several.
-		const root = libs.length > 1 ? lib.name : "";
-		for (const c of safe(() => Zotero.Collections.getByLibrary(lib.libraryID), [])) walk(c, root);
+		const root = allLibs.length > 1 ? lib.name : "";
+		const roots = libs
+			? (lib.collections || [])
+			: safe(() => Zotero.Collections.getByLibrary(lib.libraryID), []);
+		for (const c of roots) walk(c, root);
 	}
 	return out;
 }
 
 function build(w) {
+	if (activeCleanup) { safe(activeCleanup); activeCleanup = null; }
 	const doc = w.document;
 	doc.title = "Tag Explorer";
 	doc.head.replaceChildren(el(doc, "style", null, CSS));
@@ -1036,6 +1213,7 @@ function build(w) {
 	// zone, and every key press threw instead of closing the window.
 	if (keyHandler) doc.removeEventListener("keydown", keyHandler);
 	keyHandler = null;
+	onDupesUpdated = null;
 
 	if (!entries.length && loading) {
 		doc.body.append(el(doc, "div", "empty", "Reading your annotations…"));
@@ -1050,7 +1228,7 @@ function build(w) {
 	const countLabel = el(doc, "span", "n", "");
 	const refresh = el(doc, "button", null, "Refresh");
 	refresh.addEventListener("click", () => {
-		if (loading) return;          // a second click would race the first rebuild
+		if (loading || mutating) return;   // a second click would race the first rebuild
 		entries = [];
 		loading = reindex();
 		build(w);
@@ -1158,6 +1336,7 @@ function build(w) {
 	die.append(dieIcon(doc));
 	die.title = "Show a random tag from this list";
 	die.addEventListener("click", () => {
+		if (leftTimer !== null) { cancelLeft(); renderLeft(); }
 		if (!visible.length) return;
 		pickOne(visible[Math.floor(Math.random() * visible.length)]);
 		const on = listBox.querySelector(".tag.on");
@@ -1176,6 +1355,26 @@ function build(w) {
 	let showDismissed = false;
 	let trail = [];     // where you have been: { scope, axis, view, q }
 	let hIndex = -1;
+	let leftTimer = null;
+	let hlTimer = null;
+
+	const cancelLeft = () => { if (leftTimer !== null) { w.clearTimeout(leftTimer); leftTimer = null; } };
+	const cancelHl = () => { if (hlTimer !== null) { w.clearTimeout(hlTimer); hlTimer = null; } };
+	activeCleanup = () => { cancelLeft(); cancelHl(); };
+
+	onDupesUpdated = () => {
+		if (!w || w.closed) return;
+		if (axis === "tags" && !search.value.trim()) {
+			const st = listBox.scrollTop;
+			renderLeft();
+			listBox.scrollTop = st;
+		}
+		if (view && view.kind === "dupes") {
+			const st = right.scrollTop;
+			renderRight();
+			right.scrollTop = st;
+		}
+	};
 
 	const isTag = (t) => !!view && view.kind === "tag" && view.value === t;
 	// The words to mark: the global search is its own filter, so both boxes feed
@@ -1216,6 +1415,8 @@ function build(w) {
 	function step(d) {
 		const next = hIndex + d;
 		if (next < 0 || next >= trail.length) return;
+		cancelLeft();
+		cancelHl();
 		hIndex = next;
 		const was = trail[hIndex];
 		scope = was.scope;
@@ -1234,6 +1435,7 @@ function build(w) {
 	// --- moving about --------------------------------------------------------
 
 	function show(next) {
+		cancelHl();
 		view = next;
 		hlQuery = "";
 		push();
@@ -1249,17 +1451,18 @@ function build(w) {
 
 	// Arriving from somewhere else — a chip, a related book — means landing on
 	// the other axis with a clean search box.
-	function jumpToTag(tag) { axis = "tags"; search.value = ""; pickTag(tag); }
+	function jumpToTag(tag) { cancelLeft(); axis = "tags"; search.value = ""; pickTag(tag); }
 
 	// Within a book, picking a tag narrows this book rather than leaving it —
 	// clicking the same one again widens back out.
 	const narrow = (tag) =>
 		show({ kind: "book", value: view.value, tag: view.tag === tag ? null : tag });
 	const chipPick = (tag) => (view && view.kind === "book" ? narrow(tag) : jumpToTag(tag));
-	function jumpToBook(book) { axis = "books"; search.value = ""; pickBook(book); }
+	function jumpToBook(book) { cancelLeft(); axis = "books"; search.value = ""; pickBook(book); }
 
 	function setAxis(id) {
 		if (axis === id) return;
+		cancelLeft();
 		axis = id;
 		search.value = "";
 		push();
@@ -1344,19 +1547,19 @@ function build(w) {
 
 	// One grouped-or-flat, capped list of cards, repaintable in place so that
 	// typing in a filter never rebuilds the box you are typing into.
-	function listOf(rows, flat) {
+	function listOf(rows, flat, defer) {
 		let cap = HL_CAP;
 		const list = el(doc, "div");
 		const paint = () => {
-			list.replaceChildren();
 			if (!rows.length) {
-				list.append(el(doc, "div", "empty", "Nothing matches."));
+				list.replaceChildren(el(doc, "div", "empty", "Nothing matches."));
 				return;
 			}
+			const frag = doc.createDocumentFragment();
 			if (flat) {
 				// One book already: its own name over every card would be noise.
 				const ordered = rows.slice().sort((a, b) => String(a.sort).localeCompare(String(b.sort)));
-				for (const e of ordered.slice(0, cap)) list.append(card(e));
+				for (const e of ordered.slice(0, cap)) frag.append(card(e));
 			} else {
 				let room = cap;
 				for (const book of groupByBook(rows)) {
@@ -1370,18 +1573,23 @@ function build(w) {
 					// over two cards reads as a bug.
 					head.append(name, el(doc, "span", "n", shown.length < book.rows.length
 						? `${shown.length} of ${book.rows.length}` : `${book.rows.length}`));
-					list.append(head);
-					for (const e of shown) list.append(card(e));
+					frag.append(head);
+					for (const e of shown) frag.append(card(e));
 					room -= shown.length;
 				}
 			}
 			if (rows.length > cap) {
-				const more = el(doc, "button", "more", `Show all ${rows.length}`);
-				more.addEventListener("click", () => { cap = rows.length; paint(); });
-				list.append(more);
+				const rem = rows.length - cap;
+				const label = rem <= HL_CAP
+					? `Show all ${rows.length}`
+					: `Show more (+${HL_CAP}, ${rem} remaining)`;
+				const more = el(doc, "button", "more", label);
+				more.addEventListener("click", () => { cap += HL_CAP; paint(); });
+				frag.append(more);
 			}
+			list.replaceChildren(frag);
 		};
-		paint();
+		if (!defer) paint();
 		return { list, show: (next) => { rows = next; cap = HL_CAP; paint(); } };
 	}
 
@@ -1395,7 +1603,7 @@ function build(w) {
 		const count = el(doc, "span");
 		bar.append(box, count);
 
-		const list = listOf(matchText(rows, hlQuery), flat);
+		const list = listOf([], flat, true);
 		const sync = () => {
 			const shown = matchText(rows, hlQuery);
 			count.textContent = (hlQuery ? `${shown.length} of ${rows.length}` : String(rows.length))
@@ -1404,11 +1612,16 @@ function build(w) {
 		};
 		sync();
 
-		box.addEventListener("input", () => { hlQuery = box.value; sync(); });
+		box.addEventListener("input", () => {
+			hlQuery = box.value;
+			cancelHl();
+			hlTimer = w.setTimeout(() => { hlTimer = null; sync(); }, 120);
+		});
 		box.addEventListener("keydown", (ev) => {
 			if (ev.key !== "Escape" || !box.value) return;   // empty: let the layering take over
 			ev.stopPropagation();
 			ev.preventDefault();
+			cancelHl();
 			box.value = "";
 			hlQuery = "";
 			sync();
@@ -1431,6 +1644,7 @@ function build(w) {
 	}
 
 	function renderRight() {
+		cancelHl();
 		right.replaceChildren();
 		if (!view) {
 			right.append(el(doc, "div", "empty", "Pick a tag or a book."));
@@ -1449,6 +1663,7 @@ function build(w) {
 		const title = el(doc, "div", "title");
 		const rename = el(doc, "button", null, "Rename");
 		rename.title = "Rename this tag everywhere it is used";
+		rename.disabled = mutating;
 		rename.addEventListener("click", () => startRename(title));
 		title.append(el(doc, "h1", null, view.value), rename);
 		right.append(title);
@@ -1533,6 +1748,31 @@ function build(w) {
 		right.append(listOf(rows, false).list);
 	}
 
+	function pagedBlocks(items, makeBlock) {
+		const box = el(doc, "div");
+		let rendered = 0;
+		let more = null;
+		const appendNext = () => {
+			if (more) { more.remove(); more = null; }
+			const end = Math.min(items.length, rendered + DUPE_CAP);
+			const frag = doc.createDocumentFragment();
+			for (let i = rendered; i < end; i++) frag.append(makeBlock(items[i]));
+			rendered = end;
+			const rem = items.length - rendered;
+			if (rem > 0) {
+				const label = rem <= DUPE_CAP
+					? `Show all ${items.length}`
+					: `Show more (+${DUPE_CAP}, ${rem} remaining)`;
+				more = el(doc, "button", "more", label);
+				more.addEventListener("click", appendNext);
+				frag.append(more);
+			}
+			box.append(frag);
+		};
+		appendNext();
+		return box;
+	}
+
 	function renderDupes() {
 		const title = el(doc, "div", "title");
 		title.append(el(doc, "h1", null, "Possible duplicates"));
@@ -1541,16 +1781,20 @@ function build(w) {
 		right.append(el(doc, "div", "sub", dupes.length || nears.length
 			? `${dupes.length} cluster${dupes.length === 1 ? "" : "s"} \u00B7 ${merges} merge${merges === 1 ? "" : "s"}`
 				+ ` \u00B7 from ${libTags.length} tags across the whole library`
-			: `nothing left to merge among ${libTags.length} tags`));
+			: nearsPending
+				? `checking ${libTags.length} tags across the whole library\u2026`
+				: `nothing left to merge among ${libTags.length} tags`));
 
 		if (dupes.length) {
 			right.append(section("Same tag, spelled differently", "safe to merge"));
-			for (const c of dupes) right.append(dupeBlock(c, false));
+			right.append(pagedBlocks(dupes, (c) => dupeBlock(c, false)));
 		}
 		if (nears.length) {
 			right.append(section("Near misses",
 				"check before merging \u2014 some of these are meant to differ"));
-			for (const c of nears) right.append(dupeBlock(c, true));
+			right.append(pagedBlocks(nears, (c) => dupeBlock(c, true)));
+		} else if (nearsPending) {
+			right.append(section("Near misses", "checking\u2026"));
 		}
 		if (dismissed.length) {
 			// Dismissing has to be undoable, or it is a door that only shuts.
@@ -1559,7 +1803,7 @@ function build(w) {
 			toggle.addEventListener("click", () => { showDismissed = !showDismissed; renderRight(); });
 			foot.append(toggle);
 			right.append(foot);
-			if (showDismissed) for (const names of dismissed) right.append(dismissedBlock(names));
+			if (showDismissed) right.append(pagedBlocks(dismissed, dismissedBlock));
 		}
 	}
 
@@ -1567,10 +1811,11 @@ function build(w) {
 		const box = el(doc, "div", "dupe maybe");
 		const undo = el(doc, "button", null, "Suggest again");
 		undo.addEventListener("click", () => {
+			if (mutating) return;
 			const key = clusterKey(names);
 			dismissed = dismissed.filter((d) => clusterKey(d) !== key);
 			saveDismissed();
-			recountDupes();
+			applyDismissed();
 			rescope();
 			renderLeft();
 			renderRight();
@@ -1598,15 +1843,16 @@ function build(w) {
 		const box = el(doc, "div", "dupe" + (maybe ? " maybe" : ""));
 		const go = el(doc, "button", null, maybe ? "Merge\u2026" : "Merge");
 		let keep = maybe ? null : c.tags[0].tag;
-		go.disabled = !keep;
-		go.addEventListener("click", () => keep && mergeCluster(c, keep));
-
+		go.disabled = !keep || mutating;
 		const no = el(doc, "button", null, "Not duplicates");
 		no.title = "Never suggest these again";
+		no.disabled = mutating;
+		go.addEventListener("click", () => keep && mergeCluster(c, keep, go, no));
 		no.addEventListener("click", () => {
+			if (mutating) return;
 			dismissed.push(namesOf(c));
 			saveDismissed();
-			recountDupes();
+			applyDismissed();
 			rescope();
 			renderLeft();
 			renderRight();
@@ -1625,7 +1871,7 @@ function build(w) {
 			radio.type = "radio";
 			radio.name = group;
 			radio.checked = !maybe && i === 0;
-			radio.addEventListener("change", () => { keep = t.tag; go.disabled = false; });
+			radio.addEventListener("change", () => { keep = t.tag; go.disabled = mutating; });
 			lab.append(radio, el(doc, "span", null, t.tag), el(doc, "b", null, String(t.n)));
 			opts.append(lab);
 		}
@@ -1635,29 +1881,39 @@ function build(w) {
 
 	// Every other spelling renamed onto the survivor. No merge warning here —
 	// absorbing them is the whole point, and the counts are on screen.
-	async function mergeCluster(c, keep) {
-		let failed = null;
-		for (const t of c.tags) {
-			if (t.tag === keep) continue;
-			const libs = libsOf(t.tag);
-			try {
-				for (const lib of libs) await Zotero.Tags.rename(lib, t.tag, keep);
-			} catch (e) {
-				oops(e);
-				failed = e;
-				break;      // the spellings before this one did move: repaint, then say so
+	async function mergeCluster(c, keep, goBtn, noBtn) {
+		if (mutating) return;
+		mutating = true;
+		if (goBtn) { goBtn.disabled = true; goBtn.textContent = "Merging\u2026"; }
+		if (noBtn) noBtn.disabled = true;
+		try {
+			let failed = null;
+			for (const t of c.tags) {
+				if (t.tag === keep) continue;
+				const libs = libsOf(t.tag);
+				try {
+					for (const lib of libs) await Zotero.Tags.rename(lib, t.tag, keep);
+				} catch (e) {
+					oops(e);
+					failed = e;
+					break;      // the spellings before this one did move: repaint, then say so
+				}
+				renameInList(entries, t.tag, keep, libs);
 			}
-			renameInList(entries, t.tag, keep, libs);
+			await loadLibraryTags();
+			if (!w || w.closed) return;
+			rescope();
+			countLabel.textContent = summary();
+			renderLeft();
+			renderRight();
+			if (failed) right.prepend(el(doc, "div", "err", `Could not merge: ${failed.message}`));
+		} finally {
+			mutating = false;
 		}
-		await loadLibraryTags();
-		rescope();
-		countLabel.textContent = summary();
-		renderLeft();
-		renderRight();
-		if (failed) right.prepend(el(doc, "div", "err", `Could not merge: ${failed.message}`));
 	}
 
 	function startRename(title) {
+		if (mutating) return;
 		const tag = view.value;
 		const box = doc.createElement("input");
 		box.type = "text";
@@ -1670,6 +1926,7 @@ function build(w) {
 			if (ev.key !== "Enter") return;
 			ev.preventDefault();
 			done = true;
+			box.disabled = true;
 			doRename(tag, box.value.trim());
 		});
 		title.replaceChildren(box, el(doc, "span", "n",
@@ -1701,9 +1958,12 @@ function build(w) {
 		const title = right.querySelector(".title");
 		if (!title) return;
 		const merge = el(doc, "button", null, "Merge");
-		merge.addEventListener("click", () => doRename(tag, next, true));
 		const cancel = el(doc, "button", null, "Cancel");
-		cancel.addEventListener("click", () => renderRight());
+		merge.addEventListener("click", () => {
+			cancel.disabled = true;
+			doRename(tag, next, true, merge);
+		});
+		cancel.addEventListener("click", () => { if (!mutating) renderRight(); });
 		title.replaceChildren(
 			el(doc, "h1", null, next),
 			el(doc, "span", "warn",
@@ -1715,7 +1975,7 @@ function build(w) {
 			if (ev.key !== "Escape") return;
 			ev.stopPropagation();          // or the document handler closes the window
 			ev.preventDefault();
-			renderRight();
+			if (!mutating) renderRight();
 		});
 		merge.focus();
 	}
@@ -1723,28 +1983,38 @@ function build(w) {
 	// Zotero's own rename: every item in the library that carries the tag moves,
 	// the tag's colour follows it, and the change syncs. Which means it is not
 	// limited to annotations, or to the collection currently in scope.
-	async function doRename(tag, next, merging) {
+	async function doRename(tag, next, merging, btn) {
+		if (mutating) return;
 		if (!next || next === tag) return renderRight();
-		const libs = libsOf(tag);
-		if (!merging) {
-			const n = await countTagged(next, libs);
-			if (n) return warnMerge(tag, next, n);
-		}
+		mutating = true;
+		if (btn) { btn.disabled = true; btn.textContent = "Merging\u2026"; }
 		try {
-			for (const lib of libs) await Zotero.Tags.rename(lib, tag, next);
-		} catch (e) {
-			oops(e);
+			const libs = libsOf(tag);
+			if (!merging) {
+				const n = await countTagged(next, libs);
+				if (!w || w.closed) return;
+				if (n) return warnMerge(tag, next, n);
+			}
+			try {
+				for (const lib of libs) await Zotero.Tags.rename(lib, tag, next);
+			} catch (e) {
+				oops(e);
+				if (!w || w.closed) return;
+				renderRight();
+				return right.prepend(el(doc, "div", "err", `Could not rename: ${e.message}`));
+			}
+			renameInList(entries, tag, next, libs);
+			view = { kind: "tag", value: next };
+			for (const t of trail) if (t.view && t.view.kind === "tag" && t.view.value === tag) t.view = view;
+			await loadLibraryTags();   // or the duplicates panel still offers the old name
+			if (!w || w.closed) return;
+			rescope();
+			countLabel.textContent = summary();
+			renderLeft();
 			renderRight();
-			return right.prepend(el(doc, "div", "err", `Could not rename: ${e.message}`));
+		} finally {
+			mutating = false;
 		}
-		renameInList(entries, tag, next, libs);
-		view = { kind: "tag", value: next };
-		for (const t of trail) if (t.view && t.view.kind === "tag" && t.view.value === tag) t.view = view;
-		await loadLibraryTags();   // or the duplicates panel still offers the old name
-		rescope();
-		countLabel.textContent = summary();
-		renderLeft();
-		renderRight();
 	}
 
 	function card(e) {
@@ -1789,9 +2059,13 @@ function build(w) {
 		return box;
 	}
 
-	search.addEventListener("input", renderLeft);
+	search.addEventListener("input", () => {
+		cancelLeft();
+		leftTimer = w.setTimeout(() => { leftTimer = null; renderLeft(); }, 120);
+	});
 	search.addEventListener("keydown", (ev) => {
 		if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp" && ev.key !== "Enter") return;
+		if (leftTimer !== null) { cancelLeft(); renderLeft(); }
 		if (!visible.length) return;
 		ev.preventDefault();
 		const cur = visible.findIndex((x) => (axis === "tags" ? isTag(x.tag) : isBook(x.book)));
@@ -1807,8 +2081,8 @@ function build(w) {
 		// Escape peels one layer at a time. Closing the window on the first
 		// press threw away everything you had narrowed down.
 		if (e.key === "Escape") {
-			if (hlQuery) { hlQuery = ""; return renderRight(); }
-			if (search.value) { search.value = ""; return renderLeft(); }
+			if (hlQuery) { cancelHl(); hlQuery = ""; return renderRight(); }
+			if (search.value) { cancelLeft(); search.value = ""; return renderLeft(); }
 			return w.close();
 		}
 		if ((e.key === "/" && !typing(e)) || (e.key === "f" && (e.metaKey || e.ctrlKey))) {
@@ -1861,8 +2135,13 @@ function startup({ id, rootURI: uri }) {
 
 // KaTeX rides along with the first index build, so the one "Reading your
 // annotations…" screen covers both. It is a no-op on every build after.
-const reindex = () =>
-	Promise.all([buildIndex(), loadKatex()]).catch(oops).finally(() => { loading = null; });
+const reindex = () => {
+	const gen = ++indexGen;
+	const p = Promise.all([buildIndex(gen), loadKatex()])
+		.catch(oops)
+		.finally(() => { if (loading === p) loading = null; });
+	return p;
+};
 
 function openWith(collection) {
 	if (!entries.length && !loading) loading = reindex();
@@ -1880,10 +2159,7 @@ function shutdown() {
 	if (collectionMenuID) Zotero.MenuManager.unregisterMenu(collectionMenuID);
 	menuID = collectionMenuID = null;
 	if (win && !win.closed) { safe(() => saveState(win)); win.close(); }
-	win = null;
-	entries = [];
-	counts = [];
-	loading = null;
+	releaseMemory();
 }
 
 function install() {}
@@ -1891,5 +2167,5 @@ function uninstall() {}
 
 // node-only: lets test.js import the pure helpers; no-op inside Zotero.
 if (typeof module !== "undefined") {
-	module.exports = { fuzzy, rank, tagCounts, matchTags, matchColls, countByCollection, renameInList, parseMarkup, markRuns, matchText, neighbours, matchBooks, bookList, related, dupeClusters, nearMisses, clusterKey, withoutDismissed, plain, asText, groupByBook, splitMath, looksLikeMath, fitsAsMath };
+	module.exports = { fuzzy, rank, tagCounts, matchTags, matchColls, countByCollection, renameInList, parseMarkup, markRuns, matchText, neighbours, matchBooks, bookList, related, dupeClusters, nearMisses, nearMissesAsync, flatCollections, clusterKey, withoutDismissed, plain, asText, groupByBook, splitMath, looksLikeMath, fitsAsMath };
 }
